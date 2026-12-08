@@ -12,6 +12,47 @@ use tokio::time::timeout;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const FIVE_HOUR_MINUTES: u64 = 300;
 const WEEKLY_MINUTES: u64 = 10_080;
+// Undocumented endpoint behind Claude Code's `/usage`; it may change without notice.
+const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const CLAUDE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
+const CLAUDE_LOGIN_HINT: &str =
+    "Run `claude` in Terminal and sign in with your Claude subscription (`/login`), then try again.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Provider {
+    Codex,
+    Claude,
+}
+
+impl Provider {
+    fn name(self) -> &'static str {
+        match self {
+            Provider::Codex => "Codex",
+            Provider::Claude => "Claude",
+        }
+    }
+}
+
+fn parse_provider<I: IntoIterator<Item = String>>(args: I) -> Result<Provider> {
+    let mut args = args.into_iter();
+    let mut provider = Provider::Codex;
+    while let Some(arg) = args.next() {
+        let value = if arg == "--provider" {
+            args.next()
+                .context("--provider needs a value: codex or claude")?
+        } else if let Some(value) = arg.strip_prefix("--provider=") {
+            value.to_owned()
+        } else {
+            continue;
+        };
+        provider = match value.to_ascii_lowercase().as_str() {
+            "codex" => Provider::Codex,
+            "claude" => Provider::Claude,
+            other => bail!("Unknown provider `{other}`. Use codex or claude."),
+        };
+    }
+    Ok(provider)
+}
 
 async fn send_message(input: &mut ChildStdin, message: Value) -> Result<()> {
     let mut bytes = serde_json::to_vec(&message)?;
@@ -96,6 +137,150 @@ async fn fetch_rate_limits() -> Result<Value> {
     result
 }
 
+async fn read_claude_credentials() -> Result<String> {
+    // Claude Code stores its sign-in in the login keychain via `security`, so
+    // the same tool can read it without an extra access prompt.
+    if cfg!(target_os = "macos") {
+        let output = Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", CLAUDE_KEYCHAIN_SERVICE, "-w"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .await;
+        if let Ok(output) = output {
+            if output.status.success() {
+                return String::from_utf8(output.stdout)
+                    .context("Claude Code credentials are not valid UTF-8");
+            }
+        }
+    }
+
+    // Linux and older installs keep the same JSON in a file.
+    let directory = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".claude"))
+        })
+        .context("Cannot locate Claude Code credentials")?;
+    std::fs::read_to_string(directory.join(".credentials.json"))
+        .map_err(|_| anyhow!("Claude Code is not signed in. {CLAUDE_LOGIN_HINT}"))
+}
+
+fn claude_access_token(credentials: &str, now: DateTime<Utc>) -> Result<String> {
+    let credentials: Value = serde_json::from_str(credentials.trim())
+        .context("Claude Code credentials are unreadable")?;
+    let oauth = credentials
+        .get("claudeAiOauth")
+        .filter(|oauth| oauth.is_object());
+    let token = oauth
+        .and_then(|oauth| oauth.get("accessToken"))
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| {
+            anyhow!("Claude Code is not signed in with a Claude subscription. {CLAUDE_LOGIN_HINT}")
+        })?;
+    let expires_at = oauth
+        .and_then(|oauth| oauth.get("expiresAt"))
+        .and_then(Value::as_i64);
+    if expires_at.is_some_and(|millis| millis <= now.timestamp_millis()) {
+        bail!("Your Claude sign-in has expired. Run `claude` once in Terminal to renew it, then try again.");
+    }
+    Ok(token.to_owned())
+}
+
+async fn fetch_claude_usage() -> Result<Value> {
+    let token = match std::env::var("CLAUDE_CODE_OAUTH_TOKEN") {
+        Ok(token) if !token.is_empty() => token,
+        _ => claude_access_token(&read_claude_credentials().await?, Utc::now())?,
+    };
+    // The token is quoted in curl's config syntax; refuse anything that could break out.
+    if token
+        .chars()
+        .any(|c| c == '"' || c == '\\' || c.is_control() || c.is_whitespace())
+    {
+        bail!("Claude Code credentials contain an unexpected token format");
+    }
+
+    // Pass headers on stdin so the token never appears in the process list.
+    let max_time = RESPONSE_TIMEOUT.as_secs().to_string();
+    let mut child = Command::new("curl")
+        .args([
+            "--silent",
+            "--show-error",
+            "--max-time",
+            &max_time,
+            "--config",
+            "-",
+            "--write-out",
+            "\n%{http_code}",
+            CLAUDE_USAGE_URL,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("Cannot start curl to fetch Claude usage")?;
+    let config = format!(
+        "header = \"Authorization: Bearer {token}\"\n\
+         header = \"anthropic-beta: oauth-2025-04-20\"\n\
+         header = \"Accept: application/json\"\n\
+         header = \"User-Agent: ai-usage/{}\"\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    let mut input = child.stdin.take().context("Missing stdin")?;
+    input.write_all(config.as_bytes()).await?;
+    drop(input);
+
+    let output = child.wait_with_output().await?;
+    if !output.status.success() {
+        bail!(
+            "Cannot reach Claude: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (body, status) = stdout
+        .rsplit_once('\n')
+        .context("Unexpected response from curl")?;
+    match status.trim() {
+        "200" => serde_json::from_str(body).context("Invalid JSON from Claude usage endpoint"),
+        "401" | "403" => bail!("Claude rejected the saved sign-in. {CLAUDE_LOGIN_HINT}"),
+        "429" => bail!("Claude is rate limiting usage requests; try again in a few minutes."),
+        status => {
+            let snippet: String = body.chars().take(300).collect();
+            bail!("Claude usage request failed with HTTP {status}: {snippet}")
+        }
+    }
+}
+
+/// Reshapes Claude's response into the window format shared with Codex.
+fn claude_bucket(usage: &Value) -> Value {
+    let window = |key: &str, minutes: u64| {
+        let Some(window) = usage.get(key).filter(|window| window.is_object()) else {
+            return Value::Null;
+        };
+        let resets_at = window
+            .get("resets_at")
+            .and_then(Value::as_str)
+            .and_then(|date| DateTime::parse_from_rfc3339(date).ok())
+            .map(|date| date.timestamp());
+        // `utilization` is rounded to whole percents; prefer the precise value.
+        let used = ["utilization_precise", "utilization"]
+            .into_iter()
+            .find_map(|key| window.get(key).and_then(Value::as_f64));
+        json!({
+            "windowDurationMins": minutes,
+            "usedPercent": used,
+            "resetsAt": resets_at,
+        })
+    };
+    json!({
+        "primary": window("five_hour", FIVE_HOUR_MINUTES),
+        "secondary": window("seven_day", WEEKLY_MINUTES),
+    })
+}
+
 fn codex_bucket(result: &Value) -> Option<&Value> {
     if let Some(bucket) = result
         .pointer("/rateLimitsByLimitId/codex")
@@ -147,7 +332,7 @@ where
     format!("{label}: {remaining}; resets {reset}")
 }
 
-fn menu_bar_snapshot(bucket: &Value) -> Value {
+fn menu_bar_snapshot(bucket: &Value, provider: Provider) -> Value {
     let five_hour = find_window(bucket, FIVE_HOUR_MINUTES);
     let weekly = find_window(bucket, WEEKLY_MINUTES);
     let percent = |window: Option<&Value>| {
@@ -158,7 +343,7 @@ fn menu_bar_snapshot(bucket: &Value) -> Value {
             .unwrap_or_else(|| "—".into())
     };
     json!({
-        "title": format!("AI 5h {} · W {}", percent(five_hour), percent(weekly)),
+        "title": format!("{} 5h {} · W {}", provider.name(), percent(five_hour), percent(weekly)),
         "details": [
             format_window(five_hour, "5-hour", &Local),
             format_window(weekly, "Weekly", &Local),
@@ -182,21 +367,28 @@ fn widget_window(window: Option<&Value>) -> Value {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let result = fetch_rate_limits().await?;
+    let provider = parse_provider(std::env::args().skip(1))?;
+    let result = match provider {
+        Provider::Codex => fetch_rate_limits().await?,
+        Provider::Claude => fetch_claude_usage().await?,
+    };
     if std::env::args().any(|arg| arg == "--json") {
         println!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(());
     }
 
-    let bucket = codex_bucket(&result).context(
-        "No Codex quota returned. Check `codex login status`; use --json to inspect all buckets.",
-    )?;
+    let bucket = match provider {
+        Provider::Codex => codex_bucket(&result).cloned().context(
+            "No Codex quota returned. Check `codex login status`; use --json to inspect all buckets.",
+        )?,
+        Provider::Claude => claude_bucket(&result),
+    };
     if std::env::args().any(|arg| arg == "--menu-bar-json") {
-        println!("{}", menu_bar_snapshot(bucket));
+        println!("{}", menu_bar_snapshot(&bucket, provider));
         return Ok(());
     }
     for (minutes, label) in [(FIVE_HOUR_MINUTES, "5-hour"), (WEEKLY_MINUTES, "Weekly")] {
-        let window = find_window(bucket, minutes);
+        let window = find_window(&bucket, minutes);
         println!("{}", format_window(window, label, &Local));
     }
     Ok(())
@@ -209,10 +401,13 @@ mod tests {
 
     #[test]
     fn widget_windows_use_numeric_values_and_preserve_unknown_fields() {
-        let snapshot = menu_bar_snapshot(&json!({
-            "primary": {"windowDurationMins": 10080, "usedPercent": 110, "resetsAt": 1234},
-            "secondary": {"windowDurationMins": 300, "usedPercent": 12.34}
-        }));
+        let snapshot = menu_bar_snapshot(
+            &json!({
+                "primary": {"windowDurationMins": 10080, "usedPercent": 110, "resetsAt": 1234},
+                "secondary": {"windowDurationMins": 300, "usedPercent": 12.34}
+            }),
+            Provider::Codex,
+        );
         assert_eq!(
             snapshot["weekly"],
             json!({"remainingPercent": 0.0, "resetsAt": 1234})
@@ -241,8 +436,12 @@ mod tests {
             "primary": {"windowDurationMins": 10080, "usedPercent": 110},
             "secondary": {"windowDurationMins": 300, "usedPercent": 12.34}
         });
-        let snapshot = menu_bar_snapshot(&bucket);
-        assert_eq!(snapshot["title"], "AI 5h 88% · W 0%");
+        let snapshot = menu_bar_snapshot(&bucket, Provider::Codex);
+        assert_eq!(snapshot["title"], "Codex 5h 88% · W 0%");
+        assert_eq!(
+            menu_bar_snapshot(&bucket, Provider::Claude)["title"],
+            "Claude 5h 88% · W 0%"
+        );
         assert_eq!(
             snapshot["details"][0],
             format_window(find_window(&bucket, FIVE_HOUR_MINUTES), "5-hour", &Local)
@@ -259,10 +458,117 @@ mod tests {
             json!({}),
             json!({"primary": {"windowDurationMins": 300, "usedPercent": null}}),
         ] {
-            assert_eq!(menu_bar_snapshot(&bucket)["title"], "AI 5h — · W —");
+            assert_eq!(
+                menu_bar_snapshot(&bucket, Provider::Codex)["title"],
+                "Codex 5h — · W —"
+            );
         }
         let bucket = json!({"primary": {"windowDurationMins": 300, "usedPercent": -10}});
-        assert_eq!(menu_bar_snapshot(&bucket)["title"], "AI 5h 100% · W —");
+        assert_eq!(
+            menu_bar_snapshot(&bucket, Provider::Codex)["title"],
+            "Codex 5h 100% · W —"
+        );
+    }
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn provider_defaults_to_codex_and_accepts_both_flag_forms() {
+        assert_eq!(parse_provider(args(&[])).unwrap(), Provider::Codex);
+        assert_eq!(
+            parse_provider(args(&["--menu-bar-json"])).unwrap(),
+            Provider::Codex
+        );
+        assert_eq!(
+            parse_provider(args(&["--provider", "claude", "--json"])).unwrap(),
+            Provider::Claude
+        );
+        assert_eq!(
+            parse_provider(args(&["--provider=Claude"])).unwrap(),
+            Provider::Claude
+        );
+        assert_eq!(
+            parse_provider(args(&["--provider=codex"])).unwrap(),
+            Provider::Codex
+        );
+    }
+
+    #[test]
+    fn unknown_or_missing_provider_is_rejected() {
+        assert!(parse_provider(args(&["--provider", "gemini"])).is_err());
+        assert!(parse_provider(args(&["--provider"])).is_err());
+        assert!(parse_provider(args(&["--provider="])).is_err());
+    }
+
+    #[test]
+    fn claude_usage_maps_to_shared_windows() {
+        let bucket = claude_bucket(&json!({
+            "five_hour": {
+                "utilization": 13,
+                "utilization_precise": 12.5,
+                "resets_at": "2025-01-01T05:00:00.000000+00:00"
+            },
+            "seven_day": {"utilization": 40, "resets_at": null},
+            "seven_day_opus": {"utilization": 90, "resets_at": null}
+        }));
+        assert_eq!(
+            find_window(&bucket, FIVE_HOUR_MINUTES),
+            Some(&json!({"windowDurationMins": 300, "usedPercent": 12.5, "resetsAt": 1735707600}))
+        );
+        assert_eq!(
+            find_window(&bucket, WEEKLY_MINUTES),
+            Some(&json!({"windowDurationMins": 10080, "usedPercent": 40.0, "resetsAt": null}))
+        );
+        assert_eq!(
+            menu_bar_snapshot(&bucket, Provider::Claude)["title"],
+            "Claude 5h 88% · W 60%"
+        );
+    }
+
+    #[test]
+    fn missing_or_malformed_claude_windows_stay_unknown() {
+        for usage in [
+            json!({}),
+            json!({"five_hour": null, "seven_day": []}),
+            json!({"five_hour": {"utilization": "12", "resets_at": "soon"}}),
+        ] {
+            let bucket = claude_bucket(&usage);
+            assert_eq!(
+                menu_bar_snapshot(&bucket, Provider::Claude)["title"],
+                "Claude 5h — · W —",
+                "{usage}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_token_is_read_from_credentials_and_expiry_is_enforced() {
+        let now = DateTime::<Utc>::from_timestamp(1_000, 0).unwrap();
+        let credentials = |expires: Value| {
+            json!({"claudeAiOauth": {"accessToken": "sk-ant-oat01-abc", "expiresAt": expires}})
+                .to_string()
+        };
+        assert_eq!(
+            claude_access_token(&credentials(json!(1_000_001)), now).unwrap(),
+            "sk-ant-oat01-abc"
+        );
+        assert_eq!(
+            claude_access_token(&credentials(Value::Null), now).unwrap(),
+            "sk-ant-oat01-abc"
+        );
+        let expired = claude_access_token(&credentials(json!(1_000_000)), now).unwrap_err();
+        assert!(expired.to_string().contains("expired"), "{expired}");
+
+        for invalid in [
+            "not json",
+            "{}",
+            r#"{"claudeAiOauth": {"accessToken": ""}}"#,
+            r#"{"claudeAiOauth": "token"}"#,
+        ] {
+            assert!(claude_access_token(invalid, now).is_err(), "{invalid}");
+        }
     }
 
     #[test]

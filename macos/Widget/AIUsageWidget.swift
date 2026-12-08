@@ -8,6 +8,7 @@ struct UsageEntry: TimelineEntry {
     static var preview: UsageEntry {
         let now = Date()
         return UsageEntry(date: now, cache: WidgetCache(
+            provider: .codex,
             snapshot: UsageSnapshot(title: "", details: [],
                 fiveHour: UsageWindow(remainingPercent: 88, resetsAt: now.addingTimeInterval(7200).timeIntervalSince1970),
                 weekly: UsageWindow(remainingPercent: 62, resetsAt: now.addingTimeInterval(172800).timeIntervalSince1970)),
@@ -49,7 +50,8 @@ struct UsageWidgetView: View {
             HStack(spacing: 5) {
                 Image(systemName: "chart.bar.xaxis")
                     .foregroundStyle(.teal)
-                Text("Codex").fontWeight(.semibold)
+                // Follows the provider chosen in the menu bar app.
+                Text(entry.cache?.selectedProvider.displayName ?? "AI Usage").fontWeight(.semibold)
                 Spacer()
                 if isStale && entry.cache?.snapshot != nil {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -154,7 +156,7 @@ struct AIUsageWidget: Widget {
             UsageWidgetView(entry: entry)
         }
         .configurationDisplayName("AI Usage")
-        .description("Your remaining Codex allowances. Keep AI Usage running to stay up to date.")
+        .description("Your remaining Codex or Claude allowance, as chosen in the menu bar. Keep AI Usage running to stay up to date.")
         .supportedFamilies([.systemSmall, .systemMedium])
     }
 }

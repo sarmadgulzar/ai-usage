@@ -33,14 +33,17 @@ if [[ "$with_widget" == true && ( -z "${SIGNING_IDENTITY:-}" || "${SIGNING_IDENT
     exit 1
 fi
 
+codex_executable=""
 if [[ "$release" == false ]]; then
     codex_executable="$(command -v "${CODEX_BIN:-codex}" || true)"
-    if [[ -z "$codex_executable" || ! -x "$codex_executable" ]]; then
-        echo "Install Codex CLI or set CODEX_BIN to its executable path, then run this script again." >&2
-        exit 1
+    if [[ -n "$codex_executable" && -x "$codex_executable" ]]; then
+        # Local builds retain explicit/nonstandard installations as a hint.
+        codex_executable="$(cd "$(dirname "$codex_executable")" && pwd)/$(basename "$codex_executable")"
+    else
+        # Claude usage doesn't need Codex; the app still searches common paths at launch.
+        echo "Codex CLI not found; building anyway. Codex usage needs it installed (or CODEX_BIN set)." >&2
+        codex_executable=""
     fi
-    # Local builds retain explicit/nonstandard installations as a hint.
-    codex_executable="$(cd "$(dirname "$codex_executable")" && pwd)/$(basename "$codex_executable")"
 fi
 
 cargo build --locked --release --target-dir target
@@ -62,7 +65,7 @@ xcrun swiftc "${swift_flags[@]}" -framework AppKit \
 cp target/release/ai-usage "$app/Contents/MacOS/ai-usage"
 cp macos/Info.plist "$app/Contents/Info.plist"
 cp macos/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
-if [[ "$release" == false ]]; then
+if [[ -n "$codex_executable" ]]; then
     printf '%s\n' "$codex_executable" > "$app/Contents/Resources/codex-path.txt"
 fi
 if [[ "$with_widget" == true || "$release" == true ]]; then

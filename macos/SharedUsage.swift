@@ -1,5 +1,23 @@
 import Foundation
 
+enum AIProvider: String, Codable, CaseIterable {
+    case codex, claude
+
+    static let defaultsKey = "provider"
+
+    var displayName: String {
+        switch self {
+        case .codex: return "Codex"
+        case .claude: return "Claude"
+        }
+    }
+
+    /// Unknown or missing choices fall back to Codex, the original provider.
+    static func stored(in defaults: UserDefaults = .standard) -> AIProvider {
+        defaults.string(forKey: defaultsKey).flatMap(AIProvider.init(rawValue:)) ?? .codex
+    }
+}
+
 struct UsageWindow: Codable, Equatable {
     let remainingPercent: Double?
     let resetsAt: Double?
@@ -20,16 +38,21 @@ struct WidgetCache: Codable {
     static let kind = "AIUsageWidget"
     static let staleInterval: TimeInterval = 5 * 60
     let version: Int
+    // Optional so caches written before Claude support decode as Codex.
+    private let provider: AIProvider?
     let snapshot: UsageSnapshot?
     let updatedAt: Date?
     let refreshFailed: Bool
 
-    init(snapshot: UsageSnapshot?, updatedAt: Date?, refreshFailed: Bool) {
+    init(provider: AIProvider, snapshot: UsageSnapshot?, updatedAt: Date?, refreshFailed: Bool) {
         version = 1
+        self.provider = provider
         self.snapshot = snapshot
         self.updatedAt = updatedAt
         self.refreshFailed = refreshFailed
     }
+
+    var selectedProvider: AIProvider { provider ?? .codex }
 
     var expiresAt: Date? {
         guard let updatedAt else { return nil }
@@ -47,6 +70,7 @@ struct WidgetCache: Codable {
         // The fetch timestamp is visible widget data, even when allowances
         // haven't changed. Publish each successful fetch, not just quota changes.
         return updatedAt != previous.updatedAt
+            || selectedProvider != previous.selectedProvider
             || snapshot?.fiveHour != previous.snapshot?.fiveHour
             || snapshot?.weekly != previous.snapshot?.weekly
             || refreshFailed != previous.refreshFailed

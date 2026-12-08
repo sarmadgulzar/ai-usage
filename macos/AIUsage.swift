@@ -26,11 +26,11 @@ enum UsageReader {
         return environment
     }
 
-    static func read() throws -> UsageSnapshot {
+    static func read(provider: AIProvider) throws -> UsageSnapshot {
         let process = Process()
         process.executableURL = Bundle.main.executableURL?
             .deletingLastPathComponent().appendingPathComponent("ai-usage")
-        process.arguments = ["--menu-bar-json"]
+        process.arguments = ["--menu-bar-json", "--provider", provider.rawValue]
 
         let recordedPath = Bundle.main.url(forResource: "codex-path", withExtension: "txt")
             .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
@@ -73,6 +73,7 @@ enum UsageReader {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var timer: Timer?
+    private var provider = AIProvider.stored()
     private var snapshot: UsageSnapshot?
     private var lastUpdated: Date?
     private var refreshError: String?
@@ -88,7 +89,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         #if WIDGET_ENABLED
-        if let url = try? WidgetStore.sharedURL(), let cache = WidgetStore.read(from: url) {
+        if let url = try? WidgetStore.sharedURL(), let cache = WidgetStore.read(from: url),
+           cache.selectedProvider == provider {
             snapshot = cache.snapshot
             lastUpdated = cache.updatedAt
         }
@@ -120,10 +122,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard statusItem != nil, !refreshing else { return }
         refreshing = true
         render()
+        let requested = provider
         DispatchQueue.global(qos: .utility).async {
-            let result = Result { try UsageReader.read() }
+            let result = Result { try UsageReader.read(provider: requested) }
             DispatchQueue.main.async {
                 self.refreshing = false
+                // The user switched providers mid-fetch: drop the stale result.
+                guard requested == self.provider else {
+                    self.performRefresh()
+                    return
+                }
                 switch result {
                 case .success(let snapshot):
                     self.snapshot = snapshot
@@ -148,7 +156,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     #if WIDGET_ENABLED
     private func publishWidget() {
-        let cache = WidgetCache(snapshot: snapshot, updatedAt: lastUpdated, refreshFailed: refreshError != nil)
+        let cache = WidgetCache(provider: provider, snapshot: snapshot, updatedAt: lastUpdated,
+                                refreshFailed: refreshError != nil)
         do {
             try WidgetStore.write(cache, to: WidgetStore.sharedURL())
             let now = Date()
@@ -167,12 +176,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     #endif
 
     private func render() {
-        let title = snapshot?.title ?? (refreshing ? "AI …" : "AI unavailable")
+        let name = provider.displayName
+        let title = snapshot?.title ?? (refreshing ? "\(name) …" : "\(name) unavailable")
         statusItem.button?.title = title + (refreshError == nil ? "" : " ⚠︎")
-        statusItem.button?.toolTip = "Codex allowance remaining · refreshes every minute"
+        statusItem.button?.toolTip = "\(name) allowance remaining · refreshes every minute"
         let menu = NSMenu()
         menu.autoenablesItems = false
-        addInfo("Codex · remaining allowance", to: menu)
+        addInfo("\(name) · remaining allowance", to: menu)
         menu.addItem(.separator())
         if let snapshot {
             for detail in snapshot.details {
@@ -203,6 +213,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let refreshItem = addAction(refreshing ? "Refreshing…" : "Refresh Now", action: #selector(refresh), to: menu)
         refreshItem.isEnabled = !refreshing
         menu.addItem(.separator())
+        addInfo("Show Usage For", to: menu)
+        for option in AIProvider.allCases {
+            let item = addAction(option.displayName, action: #selector(selectProvider(_:)), to: menu)
+            item.representedObject = option.rawValue
+            item.state = option == provider ? .on : .off
+            item.indentationLevel = 1
+        }
+        menu.addItem(.separator())
         addAction("Quit AI Usage", action: #selector(quit), to: menu).keyEquivalent = "q"
         statusItem.menu = menu
     }
@@ -223,11 +241,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return item
     }
 
+    @objc private func selectProvider(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let selected = AIProvider(rawValue: raw), selected != provider else { return }
+        UserDefaults.standard.set(selected.rawValue, forKey: AIProvider.defaultsKey)
+        provider = selected
+        // Never show one provider's figures under the other's name.
+        snapshot = nil
+        lastUpdated = nil
+        refreshError = nil
+        render()
+        refresh()
+    }
+
     @objc private func showError() {
+        let help: String
+        switch provider {
+        case .codex:
+            help = "Check your connection and run `codex login status` in Terminal. If needed, run `codex login`, then choose Refresh Now."
+        case .claude:
+            help = "Check your connection and run `claude` in Terminal. If you aren't signed in with your Claude subscription, use `/login`, then choose Refresh Now."
+        }
         let alert = NSAlert()
-        alert.messageText = "Could not refresh Codex usage"
-        alert.informativeText = String((refreshError ?? "Unknown error").suffix(6000))
-            + "\n\nCheck your connection and run `codex login status` in Terminal. If needed, run `codex login`, then choose Refresh Now."
+        alert.messageText = "Could not refresh \(provider.displayName) usage"
+        alert.informativeText = String((refreshError ?? "Unknown error").suffix(6000)) + "\n\n" + help
         alert.addButton(withTitle: "OK")
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
