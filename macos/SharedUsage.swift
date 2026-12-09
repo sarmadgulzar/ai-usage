@@ -12,9 +12,72 @@ enum AIProvider: String, Codable, CaseIterable {
         }
     }
 
+    /// Minimum time between automatic checks. Claude rate limits its usage
+    /// endpoint, so it is polled far less often than Codex.
+    var refreshInterval: TimeInterval {
+        switch self {
+        case .codex: return 60
+        case .claude: return 5 * 60
+        }
+    }
+
+    /// How long fetched figures count as current, allowing for a missed check.
+    var staleAfter: TimeInterval {
+        switch self {
+        case .codex: return 5 * 60
+        case .claude: return 15 * 60
+        }
+    }
+
+    var refreshDescription: String {
+        switch self {
+        case .codex: return "every minute"
+        case .claude: return "every 5 minutes"
+        }
+    }
+
     /// Unknown or missing choices fall back to Codex, the original provider.
     static func stored(in defaults: UserDefaults = .standard) -> AIProvider {
         defaults.string(forKey: defaultsKey).flatMap(AIProvider.init(rawValue:)) ?? .codex
+    }
+}
+
+/// Decides when the menu bar app may fetch one provider's usage.
+struct RefreshSchedule {
+    /// Waits after consecutive rate limits: 5, 10, 20, then 30 minutes.
+    static let backoff: [TimeInterval] = [5 * 60, 10 * 60, 20 * 60, 30 * 60]
+    // Timer ticks drift slightly; don't skip a check over a few seconds.
+    static let tolerance: TimeInterval = 5
+
+    private(set) var lastAttempt: Date?
+    private(set) var blockedUntil: Date?
+    private var consecutiveRateLimits = 0
+
+    func isBlocked(at date: Date) -> Bool {
+        blockedUntil.map { date < $0 } ?? false
+    }
+
+    /// Manual requests skip the polling interval but never a rate-limit backoff.
+    func allowsFetch(at date: Date, interval: TimeInterval, manual: Bool) -> Bool {
+        if isBlocked(at: date) { return false }
+        if manual { return true }
+        guard let lastAttempt else { return true }
+        return date.timeIntervalSince(lastAttempt) >= interval - Self.tolerance
+    }
+
+    mutating func recordAttempt(at date: Date) {
+        lastAttempt = date
+    }
+
+    mutating func recordSuccess() {
+        consecutiveRateLimits = 0
+        blockedUntil = nil
+    }
+
+    mutating func recordRateLimit(at date: Date, retryAfter: TimeInterval?) {
+        let step = Self.backoff[min(consecutiveRateLimits, Self.backoff.count - 1)]
+        consecutiveRateLimits += 1
+        blockedUntil = date.addingTimeInterval(max(step, retryAfter ?? 0))
     }
 }
 
@@ -57,7 +120,7 @@ struct WidgetCache: Codable {
     var expiresAt: Date? {
         guard let updatedAt else { return nil }
         let resets = [snapshot?.fiveHour?.resetDate, snapshot?.weekly?.resetDate].compactMap { $0 }
-        return ([updatedAt.addingTimeInterval(Self.staleInterval)] + resets).min()
+        return ([updatedAt.addingTimeInterval(selectedProvider.staleAfter)] + resets).min()
     }
 
     func isStale(at date: Date) -> Bool {

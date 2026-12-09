@@ -54,6 +54,10 @@ enum UsageReader {
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         errorReader.wait()
+        if process.terminationStatus == UsageRateLimited.exitStatus {
+            let info = try? JSONDecoder().decode(UsageRateLimited.self, from: data)
+            throw info ?? UsageRateLimited(retryAfter: nil)
+        }
         guard process.terminationStatus == 0 else {
             let diagnostics = String(decoding: capturedErrors.data, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -70,13 +74,25 @@ enum UsageReader {
     }
 }
 
+/// The provider asked us to check less often (`ai-usage` exits with EX_TEMPFAIL).
+struct UsageRateLimited: Error, LocalizedError, Decodable {
+    static let exitStatus: Int32 = 75
+    let retryAfter: TimeInterval?
+
+    var errorDescription: String? {
+        "The provider is limiting how often usage can be checked (HTTP 429)."
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var timer: Timer?
     private var provider = AIProvider.stored()
+    private var schedules: [AIProvider: RefreshSchedule] = [:]
     private var snapshot: UsageSnapshot?
     private var lastUpdated: Date?
     private var refreshError: String?
+    private var rateLimited = false
     private var refreshing = false
     #if WIDGET_ENABLED
     private var widgetError: String?
@@ -93,9 +109,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            cache.selectedProvider == provider {
             snapshot = cache.snapshot
             lastUpdated = cache.updatedAt
+            // Relaunching shouldn't re-check sooner than the polling interval.
+            if let updatedAt = cache.updatedAt {
+                schedules[provider, default: RefreshSchedule()].recordAttempt(at: updatedAt)
+            }
         }
         #endif
-        refresh()
+        performRefresh(manual: false)
         let timer = Timer(timeInterval: 60, target: self, selector: #selector(scheduledRefresh), userInfo: nil, repeats: true)
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
@@ -109,17 +129,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Keep a manual request pending if a scheduled fetch is already running.
         widgetReloadRequested = true
         #endif
-        performRefresh()
+        performRefresh(manual: true)
     }
 
     @objc private func scheduledRefresh() {
-        performRefresh()
+        performRefresh(manual: false)
     }
 
-    private func performRefresh() {
+    private func performRefresh(manual: Bool) {
         // A cold-launch URL can arrive before applicationDidFinishLaunching.
         // Its unconditional refresh will service the request after setup.
         guard statusItem != nil, !refreshing else { return }
+        let now = Date()
+        guard schedules[provider, default: RefreshSchedule()]
+            .allowsFetch(at: now, interval: provider.refreshInterval, manual: manual) else {
+            // Re-render so the menu notices when a backoff has ended.
+            render()
+            return
+        }
+        schedules[provider, default: RefreshSchedule()].recordAttempt(at: now)
         refreshing = true
         render()
         let requested = provider
@@ -129,7 +157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.refreshing = false
                 // The user switched providers mid-fetch: drop the stale result.
                 guard requested == self.provider else {
-                    self.performRefresh()
+                    self.performRefresh(manual: true)
                     return
                 }
                 switch result {
@@ -137,8 +165,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.snapshot = snapshot
                     self.lastUpdated = Date()
                     self.refreshError = nil
+                    self.rateLimited = false
+                    self.schedules[requested, default: RefreshSchedule()].recordSuccess()
+                case .failure(let error as UsageRateLimited):
+                    // Keep showing the last figures; they age into "stale" on their own.
+                    self.refreshError = error.localizedDescription
+                    self.rateLimited = true
+                    self.schedules[requested, default: RefreshSchedule()]
+                        .recordRateLimit(at: Date(), retryAfter: error.retryAfter)
                 case .failure(let error):
                     self.refreshError = error.localizedDescription
+                    self.rateLimited = false
                 }
                 #if WIDGET_ENABLED
                 self.publishWidget()
@@ -157,7 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     #if WIDGET_ENABLED
     private func publishWidget() {
         let cache = WidgetCache(provider: provider, snapshot: snapshot, updatedAt: lastUpdated,
-                                refreshFailed: refreshError != nil)
+                                refreshFailed: refreshError != nil && !rateLimited)
         do {
             try WidgetStore.write(cache, to: WidgetStore.sharedURL())
             let now = Date()
@@ -178,8 +215,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func render() {
         let name = provider.displayName
         let title = snapshot?.title ?? (refreshing ? "\(name) …" : "\(name) unavailable")
-        statusItem.button?.title = title + (refreshError == nil ? "" : " ⚠︎")
-        statusItem.button?.toolTip = "\(name) allowance remaining · refreshes every minute"
+        // A rate limit keeps valid figures on screen; the menu explains the pause.
+        let warn = refreshError != nil && !(rateLimited && snapshot != nil)
+        statusItem.button?.title = title + (warn ? " ⚠︎" : "")
+        statusItem.button?.toolTip = "\(name) allowance remaining · refreshes \(provider.refreshDescription)"
         let menu = NSMenu()
         menu.autoenablesItems = false
         addInfo("\(name) · remaining allowance", to: menu)
@@ -198,12 +237,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         if let lastUpdated {
             let formatted = DateFormatter.localizedString(from: lastUpdated, dateStyle: .short, timeStyle: .medium)
-            addInfo("\(refreshError == nil ? "Updated" : "Stale · last updated") \(formatted)", to: menu)
+            let prefix = refreshError == nil ? "Updated" : (rateLimited ? "Last updated" : "Stale · last updated")
+            addInfo("\(prefix) \(formatted)", to: menu)
         }
+        let blocked = schedules[provider]?.isBlocked(at: Date()) ?? false
         if let refreshError {
-            let item = addInfo("Refresh failed · retrying every minute", to: menu)
+            let item = addInfo(rateLimited ? "\(name) paused checks · \(nextTryDescription)"
+                                           : "Refresh failed · retrying \(provider.refreshDescription)", to: menu)
             item.toolTip = refreshError
-            addAction("Show Error…", action: #selector(showError), to: menu)
+            addAction(rateLimited ? "Why?…" : "Show Error…", action: #selector(showError), to: menu)
         }
         #if WIDGET_ENABLED
         if let widgetError {
@@ -211,7 +253,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         #endif
         let refreshItem = addAction(refreshing ? "Refreshing…" : "Refresh Now", action: #selector(refresh), to: menu)
-        refreshItem.isEnabled = !refreshing
+        refreshItem.isEnabled = !refreshing && !blocked
         menu.addItem(.separator())
         addInfo("Show Usage For", to: menu)
         for option in AIProvider.allCases {
@@ -250,20 +292,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         snapshot = nil
         lastUpdated = nil
         refreshError = nil
+        rateLimited = false
         render()
         refresh()
+    }
+
+    private var nextTryDescription: String {
+        guard let until = schedules[provider]?.blockedUntil, until > Date() else { return "retrying shortly" }
+        return "next try \(DateFormatter.localizedString(from: until, dateStyle: .none, timeStyle: .short))"
     }
 
     @objc private func showError() {
         let help: String
         switch provider {
+        case _ where rateLimited:
+            help = "\(provider.displayName) limits how often usage can be checked, and other tools using the same sign-in count too. AI Usage backs off and will try again automatically (\(nextTryDescription)). Nothing needs fixing."
         case .codex:
             help = "Check your connection and run `codex login status` in Terminal. If needed, run `codex login`, then choose Refresh Now."
         case .claude:
             help = "Check your connection and run `claude` in Terminal. If you aren't signed in with your Claude subscription, use `/login`, then choose Refresh Now."
         }
         let alert = NSAlert()
-        alert.messageText = "Could not refresh \(provider.displayName) usage"
+        alert.messageText = rateLimited ? "\(provider.displayName) paused usage checks"
+                                        : "Could not refresh \(provider.displayName) usage"
         alert.informativeText = String((refreshError ?? "Unknown error").suffix(6000)) + "\n\n" + help
         alert.addButton(withTitle: "OK")
         NSApp.activate(ignoringOtherApps: true)

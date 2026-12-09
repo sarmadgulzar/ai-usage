@@ -38,6 +38,37 @@ enum SharedUsageTests {
         assert(switched.needsReload(comparedTo: cache, at: now, lastReload: now),
                "Switching providers must relabel the widget even if figures match")
 
+        let claudeCache = WidgetCache(provider: .claude,
+            snapshot: UsageSnapshot(title: "", details: [], fiveHour: nil, weekly: nil),
+            updatedAt: now, refreshFailed: false)
+        assert(!claudeCache.isStale(at: now.addingTimeInterval(10 * 60)),
+               "Claude polls every 5 minutes, so 10-minute-old figures are still current")
+        assert(claudeCache.isStale(at: now.addingTimeInterval(15 * 60)))
+
+        var schedule = RefreshSchedule()
+        assert(schedule.allowsFetch(at: now, interval: 300, manual: false), "First check runs immediately")
+        schedule.recordAttempt(at: now)
+        assert(!schedule.allowsFetch(at: now.addingTimeInterval(60), interval: 300, manual: false))
+        assert(schedule.allowsFetch(at: now.addingTimeInterval(296), interval: 300, manual: false),
+               "Timer drift must not skip a whole interval")
+        assert(schedule.allowsFetch(at: now.addingTimeInterval(60), interval: 300, manual: true),
+               "Refresh Now skips the polling interval")
+        schedule.recordRateLimit(at: now, retryAfter: 131)
+        assert(!schedule.allowsFetch(at: now.addingTimeInterval(299), interval: 300, manual: true),
+               "Refresh Now must not bypass a rate-limit backoff")
+        assert(schedule.blockedUntil == now.addingTimeInterval(300), "Short Retry-After still waits 5 minutes")
+        schedule.recordRateLimit(at: now, retryAfter: nil)
+        assert(schedule.blockedUntil == now.addingTimeInterval(600), "Backoff doubles")
+        schedule.recordRateLimit(at: now, retryAfter: 3600)
+        assert(schedule.blockedUntil == now.addingTimeInterval(3600), "A longer Retry-After wins")
+        for _ in 0..<5 { schedule.recordRateLimit(at: now, retryAfter: nil) }
+        assert(schedule.blockedUntil == now.addingTimeInterval(1800), "Backoff caps at 30 minutes")
+        assert(schedule.allowsFetch(at: now.addingTimeInterval(1800), interval: 300, manual: false))
+        schedule.recordSuccess()
+        assert(!schedule.isBlocked(at: now))
+        schedule.recordRateLimit(at: now, retryAfter: nil)
+        assert(schedule.blockedUntil == now.addingTimeInterval(300), "Success resets the backoff")
+
         let suite = "AIUsageTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }

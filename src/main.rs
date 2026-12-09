@@ -212,7 +212,7 @@ async fn fetch_claude_usage() -> Result<Value> {
             "--config",
             "-",
             "--write-out",
-            "\n%{http_code}",
+            "\n%{http_code} %header{retry-after}",
             CLAUDE_USAGE_URL,
         ])
         .stdin(Stdio::piped())
@@ -240,18 +240,51 @@ async fn fetch_claude_usage() -> Result<Value> {
         );
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let (body, status) = stdout
+    let (body, status_line) = stdout
         .rsplit_once('\n')
         .context("Unexpected response from curl")?;
-    match status.trim() {
+    let (status, retry_after) = parse_curl_status(status_line);
+    match status {
         "200" => serde_json::from_str(body).context("Invalid JSON from Claude usage endpoint"),
         "401" | "403" => bail!("Claude rejected the saved sign-in. {CLAUDE_LOGIN_HINT}"),
-        "429" => bail!("Claude is rate limiting usage requests; try again in a few minutes."),
+        "429" => Err(RateLimited { retry_after }.into()),
         status => {
             let snippet: String = body.chars().take(300).collect();
             bail!("Claude usage request failed with HTTP {status}: {snippet}")
         }
     }
+}
+
+/// Exit status for a temporary rate limit (BSD `EX_TEMPFAIL`), so the menu bar
+/// app can back off instead of treating it as a sign-in problem.
+const EXIT_RATE_LIMITED: u8 = 75;
+
+#[derive(Debug)]
+struct RateLimited {
+    retry_after: Option<u64>,
+}
+
+impl Display for RateLimited {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Claude is limiting how often usage can be checked (HTTP 429)."
+        )?;
+        if let Some(seconds) = self.retry_after {
+            write!(formatter, " Retry after {seconds} seconds.")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
+/// Splits curl's `--write-out` line into the status code and a numeric Retry-After.
+fn parse_curl_status(line: &str) -> (&str, Option<u64>) {
+    let mut parts = line.split_whitespace();
+    let status = parts.next().unwrap_or("");
+    let retry_after = parts.next().and_then(|value| value.parse().ok());
+    (status, retry_after)
 }
 
 /// Reshapes Claude's response into the window format shared with Codex.
@@ -366,7 +399,29 @@ fn widget_window(window: Option<&Value>) -> Value {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            // Same format anyhow uses when main returns an error.
+            eprintln!("Error: {error:?}");
+            if let Some(limited) = error.downcast_ref::<RateLimited>() {
+                // Machine-readable for the menu bar app, which schedules the retry.
+                if std::env::args().any(|arg| arg == "--menu-bar-json") {
+                    println!(
+                        "{}",
+                        json!({"rateLimited": true, "retryAfter": limited.retry_after})
+                    );
+                }
+                std::process::ExitCode::from(EXIT_RATE_LIMITED)
+            } else {
+                std::process::ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+async fn run() -> Result<()> {
     let provider = parse_provider(std::env::args().skip(1))?;
     let result = match provider {
         Provider::Codex => fetch_rate_limits().await?,
@@ -500,6 +555,29 @@ mod tests {
         assert!(parse_provider(args(&["--provider", "gemini"])).is_err());
         assert!(parse_provider(args(&["--provider"])).is_err());
         assert!(parse_provider(args(&["--provider="])).is_err());
+    }
+
+    #[test]
+    fn curl_status_line_yields_code_and_numeric_retry_after() {
+        assert_eq!(parse_curl_status("200 "), ("200", None));
+        assert_eq!(parse_curl_status("429 120"), ("429", Some(120)));
+        // HTTP-date Retry-After values aren't used; the app backs off on its own.
+        assert_eq!(
+            parse_curl_status("429 Wed, 09 Dec 2026 10:00:00 GMT"),
+            ("429", None)
+        );
+        assert_eq!(parse_curl_status(""), ("", None));
+    }
+
+    #[test]
+    fn rate_limits_are_distinguishable_from_other_errors() {
+        let error: anyhow::Error = RateLimited {
+            retry_after: Some(60),
+        }
+        .into();
+        assert!(error.is::<RateLimited>());
+        assert!(error.to_string().contains("Retry after 60 seconds"));
+        assert!(!anyhow!("Claude rejected the saved sign-in").is::<RateLimited>());
     }
 
     #[test]
