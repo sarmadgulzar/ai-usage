@@ -41,9 +41,8 @@ enum SharedUsageTests {
         let claudeCache = WidgetCache(provider: .claude,
             snapshot: UsageSnapshot(title: "", details: [], fiveHour: nil, weekly: nil),
             updatedAt: now, refreshFailed: false)
-        assert(!claudeCache.isStale(at: now.addingTimeInterval(10 * 60)),
-               "Claude polls every 5 minutes, so 10-minute-old figures are still current")
-        assert(claudeCache.isStale(at: now.addingTimeInterval(15 * 60)))
+        assert(!claudeCache.isStale(at: now.addingTimeInterval(299)))
+        assert(claudeCache.isStale(at: now.addingTimeInterval(300)), "Claude figures age like Codex's")
 
         var schedule = RefreshSchedule()
         assert(schedule.allowsFetch(at: now, interval: 300, manual: false), "First check runs immediately")

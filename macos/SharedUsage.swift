@@ -12,29 +12,14 @@ enum AIProvider: String, Codable, CaseIterable {
         }
     }
 
-    /// Minimum time between automatic checks. Claude rate limits its usage
-    /// endpoint, so it is polled far less often than Codex.
-    var refreshInterval: TimeInterval {
-        switch self {
-        case .codex: return 60
-        case .claude: return 5 * 60
-        }
-    }
+    /// Minimum time between automatic checks. Claude may answer with HTTP 429
+    /// at this rate; RefreshSchedule then backs off until it recovers.
+    var refreshInterval: TimeInterval { 60 }
 
-    /// How long fetched figures count as current, allowing for a missed check.
-    var staleAfter: TimeInterval {
-        switch self {
-        case .codex: return 5 * 60
-        case .claude: return 15 * 60
-        }
-    }
+    /// How long fetched figures count as current, allowing for missed checks.
+    var staleAfter: TimeInterval { 5 * 60 }
 
-    var refreshDescription: String {
-        switch self {
-        case .codex: return "every minute"
-        case .claude: return "every 5 minutes"
-        }
-    }
+    var refreshDescription: String { "every minute" }
 
     /// Unknown or missing choices fall back to Codex, the original provider.
     static func stored(in defaults: UserDefaults = .standard) -> AIProvider {
